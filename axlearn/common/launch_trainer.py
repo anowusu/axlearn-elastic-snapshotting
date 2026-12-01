@@ -117,6 +117,17 @@ flags.DEFINE_string(
 )
 flags.DEFINE_bool("elastic_enabled", False, "Enables Pathways elastic training.")
 flags.DEFINE_integer("elastic_min_slice_count", -1, "Minimum active slices (-1 waits for all).")
+flags.DEFINE_integer(
+    "elastic_init_min_slice_count",
+    -1,
+    "Minimum active slices for initial startup (-1 waits for all).",
+)
+flags.DEFINE_integer(
+    "elastic_init_timeout_secs",
+    180,
+    "Seconds to wait for elastic_init_min_slice_count before falling back to "
+    "elastic_min_slice_count (<=0 disables fallback).",
+)
 flags.DEFINE_enum("elastic_backup_kind", "snapshot", ["snapshot", "checkpoint"], "Backup kind.")
 flags.DEFINE_integer("elastic_snapshot_every_n_steps", 5, "Snapshot frequency in steps.")
 flags.DEFINE_bool("elastic_snapshot_stage_in_hbm", False, "Stage snapshots in HBM.")
