@@ -153,6 +153,8 @@ class SpmdTrainer(Module):
         checkpointer: BaseCheckpointer.Config = Checkpointer.default_config()
         elastic_enabled: bool = False
         elastic_min_slice_count: int = -1
+        elastic_init_min_slice_count: int = -1
+        elastic_init_timeout_secs: int = 180
         elastic_scale_grad_accumulation: bool = True
         # A dict of evaler names to configs, each name must be non-empty.
         evalers: dict[str, SpmdEvaler.Config] = {}
@@ -306,8 +308,7 @@ class SpmdTrainer(Module):
                 [device.platform for device in local_devices],
             )
         self._step_log("Mesh shape: %s", cfg.mesh_shape)
-        kw = dict(minimum_slice_count=cfg.elastic_min_slice_count, poll_interval=5)
-        self._elastic_manager = mgr = elastic_manager.Manager(**kw) if cfg.elastic_enabled else None
+        self._elastic_manager = mgr = elastic_utils.create_manager(cfg)
         if devices is None:
             devices = utils.create_device_mesh(cfg.mesh_shape, devices=mgr and mgr.active_devices)
         self._mesh = mesh = jax.sharding.Mesh(devices, cfg.mesh_axis_names)
@@ -376,20 +377,21 @@ class SpmdTrainer(Module):
             )
             # Create evalers, which depend on model_param_partition_specs.
             self._evalers = {}
-            for evaler_name, evaler_cfg in cfg.evalers.items():
-                evaler_cfg.summary_writer.dir = evaler_cfg.summary_writer.dir or os.path.join(
-                    cfg.dir, "summaries", evaler_name
-                )
-                if cfg.batch_axis_names is not None:
-                    maybe_set_config(
-                        evaler_cfg.input, partition_spec=PartitionSpec(cfg.batch_axis_names)
+            with elastic_utils.full_mesh(self):
+                for evaler_name, evaler_cfg in cfg.evalers.items():
+                    evaler_cfg.summary_writer.dir = evaler_cfg.summary_writer.dir or os.path.join(
+                        cfg.dir, "summaries", evaler_name
                     )
-                self._evalers[evaler_name] = self._add_child(
-                    evaler_name,
-                    evaler_cfg,
-                    model=self.model,
-                    model_param_partition_specs=model_param_partition_specs,
-                )
+                    if cfg.batch_axis_names is not None:
+                        maybe_set_config(
+                            evaler_cfg.input, partition_spec=PartitionSpec(cfg.batch_axis_names)
+                        )
+                    self._evalers[evaler_name] = self._add_child(
+                        evaler_name,
+                        evaler_cfg,
+                        model=self.model,
+                        model_param_partition_specs=model_param_partition_specs,
+                    )
         self._maybe_record_event(measurement.Event.END_ACCELERATOR_INIT)
         self._record_slice_counts()
 
@@ -1247,6 +1249,17 @@ class SpmdTrainer(Module):
         force_runs: Optional[set[str]] = None,
     ) -> dict[str, Any]:
         """Runs evaluations and returns the corresponding summaries."""
+        if self._evalers and elastic_utils.is_degraded(self):
+            mgr = self._elastic_manager
+            logging.log_every_n_seconds(
+                logging.WARNING,
+                "[ELASTIC] Skipping eval at step %s while degraded (%d/%d slices active).",
+                60,
+                self.step,
+                mgr.active_slice_count,
+                mgr.total_slice_count,
+            )
+            return {evaler_name: None for evaler_name in self._evalers}
         eval_start_time = datetime.datetime.now(datetime.timezone.utc)
         evaler_summaries = {}
         # Note: we will use the same eval key as the training keys of the future step,
