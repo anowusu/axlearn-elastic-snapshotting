@@ -3,6 +3,11 @@
 """Tests trainer launch utilities."""
 
 import copy
+import multiprocessing
+import os
+import signal
+import tempfile
+import time
 from collections.abc import Sequence
 from typing import Optional
 from unittest import mock
@@ -199,6 +204,60 @@ class GetTrainerConfigTest(TestCase):
 
             # Verify that the pre-existing value was not overridden
             self.assertEqual(cfg.crash_on_hang_timeout_seconds, 5000)
+
+
+class SigtermHandlerTest(TestCase):
+    """Tests _make_sigterm_handler."""
+
+    def test_trainer_process_records_preemption(self):
+        recorder = mock.MagicMock()
+        handler = launch_trainer._make_sigterm_handler(recorder, main_pid=os.getpid())
+        with self.assertRaises(SystemExit) as cm:
+            handler(signal.SIGTERM, None)
+        self.assertEqual(cm.exception.code, 143)
+        recorder.record_preemption.assert_called_once_with()
+
+    def test_inherited_handler_restores_default_action(self):
+        recorder = mock.MagicMock()
+        handler = launch_trainer._make_sigterm_handler(recorder, main_pid=os.getpid() + 1)
+        with (
+            mock.patch.object(launch_trainer.signal, "signal") as mock_signal,
+            mock.patch.object(launch_trainer.os, "kill") as mock_kill,
+            # os._exit never returns; model that so the trainer path is not reached.
+            mock.patch.object(launch_trainer.os, "_exit", side_effect=SystemExit) as mock_exit,
+            self.assertRaises(SystemExit),
+        ):
+            handler(signal.SIGTERM, None)
+        mock_signal.assert_called_once_with(signal.SIGTERM, signal.SIG_DFL)
+        mock_kill.assert_called_once_with(os.getpid(), signal.SIGTERM)
+        mock_exit.assert_called_once_with(128 + signal.SIGTERM)
+        recorder.record_preemption.assert_not_called()
+
+    def test_forked_child_terminates_without_recording_preemption(self):
+        """Like a goodput uploader worker forked by the trainer and stopped via terminate()."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            marker = os.path.join(tmp_dir, "preemption_recorded")
+
+            class _Recorder:
+                def record_preemption(self):
+                    with open(marker, "a", encoding="utf-8") as f:
+                        f.write(f"{os.getpid()}\n")
+
+            handler = launch_trainer._make_sigterm_handler(_Recorder(), main_pid=os.getpid())
+            prev_handler = signal.signal(signal.SIGTERM, handler)
+            try:
+                proc = multiprocessing.get_context("fork").Process(
+                    target=time.sleep, args=(60,), daemon=True
+                )
+                proc.start()
+                proc.terminate()
+                proc.join(timeout=10)
+            finally:
+                signal.signal(signal.SIGTERM, prev_handler)
+
+            self.assertFalse(proc.is_alive())
+            self.assertEqual(proc.exitcode, -signal.SIGTERM)
+            self.assertFalse(os.path.exists(marker))
 
 
 if __name__ == "__main__":
