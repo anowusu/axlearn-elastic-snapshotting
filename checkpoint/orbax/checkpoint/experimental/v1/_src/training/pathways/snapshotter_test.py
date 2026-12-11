@@ -501,6 +501,55 @@ class SnapshotterTest(parameterized.TestCase):
     restored = manager.load(self.abstract_pytree, reset_snapshot_state=False)
     test_utils.assert_tree_equal(self, self.pytree, restored)
 
+  def test_save_may_alias_reuses_arrays_already_in_pinned_host(self):
+    manager = snapshotter.Snapshotter()
+    pinned_sharding = self.pytree['a'].sharding.with_memory_kind('pinned_host')
+    pinned_input = jax.device_put(self.pytree['a'], pinned_sharding)
+    jax.block_until_ready(pinned_input)
+    device_put = jax.device_put
+    results = []
+
+    def recording_device_put(x, *args, **kwargs):
+      out = device_put(x, *args, **kwargs)
+      for src, dst in zip(
+          jax.tree.leaves(x), jax.tree.leaves(out), strict=True
+      ):
+        if src is pinned_input:
+          results.append(dst)
+      return out
+
+    with mock.patch.object(
+        jax, 'device_put', autospec=True, side_effect=recording_device_put
+    ):
+      manager.save(1, {**self.pytree, 'a': pinned_input}, may_alias=True)
+      manager.join()
+
+    self.assertLen(results, 1)
+    self.assertIs(results[0], pinned_input)
+    restored = manager.load(self.abstract_pytree, reset_snapshot_state=False)
+    test_utils.assert_tree_equal(self, self.pytree, restored)
+
+  def test_load_liveness_probe_batches_single_leaf_pytree(self):
+    manager = snapshotter.Snapshotter()
+    single_leaf_tree = {'a': self.pytree['a']}
+    single_leaf_abstract = {'a': self.abstract_pytree['a']}
+    manager.save(0, single_leaf_tree)
+    manager.join()
+
+    original_block_until_ready = jax.block_until_ready
+    with mock.patch.object(
+        jax,
+        'block_until_ready',
+        autospec=True,
+        side_effect=original_block_until_ready,
+    ) as mock_block:
+      restored = manager.load(single_leaf_abstract, reset_snapshot_state=False)
+
+    test_utils.assert_tree_equal(self, single_leaf_tree, restored)
+    num_replicas = self.pytree['a'].sharding.mesh.shape['x']
+    for call in mock_block.call_args_list[:num_replicas]:
+      self.assertLen(jax.tree.leaves(call.args[0]), 2)
+
   @parameterized.named_parameters(
       ('replica_axis_0', 0, (2, 2, -1), (1, 2, -1), 'data'),
       ('replica_axis_1', 1, (1, 2, -1), (1, 1, -1), 'fsdp'),
@@ -560,9 +609,24 @@ class SnapshotterTest(parameterized.TestCase):
     with self._record_device_puts() as save_puts:
       manager.save(1, state)
       manager.join()
-    for src, dst in save_puts:
-      if src is offloaded:
-        self.assertEqual(dst.memory_kind, 'pinned_host')
+    offloaded_targets = [
+        target for source, target in save_puts if source is offloaded
+    ]
+    self.assertNotEmpty(offloaded_targets)
+    for target in offloaded_targets:
+      self.assertEqual(target.memory_kind, 'pinned_host')
+    assert manager._latest_snapshot is not None
+    replica_trees, _ = manager._latest_snapshot
+    self.assertLen(replica_trees, save_mesh.devices.shape[replica_axis_index])
+    for i, replica_tree in enumerate(replica_trees):
+      expected_key_sharding = jax.sharding.NamedSharding(
+          jax.sharding.Mesh(
+              save_mesh.devices.take([i], axis=replica_axis_index), axis_names
+          ),
+          jax.sharding.PartitionSpec(),
+          memory_kind='pinned_host',
+      )
+      self.assertEqual(replica_tree['key'].sharding, expected_key_sharding)
     restored = manager.load(abstract_state)
 
     self.assertEqual(restored['key'].sharding, restored_key_sharding)
@@ -573,15 +637,26 @@ class SnapshotterTest(parameterized.TestCase):
     )
     np.testing.assert_array_equal(restored['vector'], vector)
 
-  def test_try_load_keeps_non_array_leaves_and_handles_errors(self):
+  def test_try_load_returns_none_when_empty(self):
+    target = {'a': self.abstract_pytree['a'], 'i': {'k': 0}}
+    self.assertEqual(snapshotter.Snapshotter().try_load(target), (None, None))
+    self.assertEqual(
+        snapshotter.Snapshotter(replica_axis_index=5).try_load(target),
+        (None, None),
+    )
+
+  def test_try_load_preserves_non_array_leaves(self):
     manager = snapshotter.Snapshotter()
     target = {'a': self.abstract_pytree['a'], 'i': {'k': 0}}
-    self.assertEqual(manager.try_load(target), (None, None))
     manager.save(5, {'a': self.pytree['a'], 'i': {'k': 9}})
     step, restored = manager.try_load(target)
     assert restored is not None
     self.assertEqual(step, 5)
     self.assertEqual(restored['i'], {'k': 9})
+
+  def test_try_load_raises_on_structure_and_shape_mismatches(self):
+    manager = snapshotter.Snapshotter()
+    manager.save(5, {'a': self.pytree['a'], 'i': {'k': 9}})
     with self.assertRaises(ValueError):
       manager.try_load({'a': self.abstract_pytree['a']})
     assert manager.latest is not None
@@ -593,6 +668,12 @@ class SnapshotterTest(parameterized.TestCase):
       manager.try_load({'a': bad_shape, 'i': {'k': 0}})
     assert manager.latest is not None
     self.assertEqual(manager.latest.step, 5)
+
+  def test_try_load_clears_snapshot_when_all_replicas_inactive(self):
+    manager = snapshotter.Snapshotter()
+    target = {'a': self.abstract_pytree['a'], 'i': {'k': 0}}
+    manager.save(5, {'a': self.pytree['a'], 'i': {'k': 9}})
+    manager.join()
     assert manager._latest_snapshot is not None
     for replica_tree in manager._latest_snapshot[0]:
       for leaf in jax.tree.leaves(replica_tree):
@@ -662,6 +743,44 @@ class SnapshotterTest(parameterized.TestCase):
     ):
       np.testing.assert_array_equal(expected, actual)
 
+  def test_save_restore_multiple_meshes(self):
+    devices = jax.devices()
+    slices = len({d.slice_index for d in devices})
+    mesh_3d = jax.sharding.Mesh(
+        np.asarray(devices).reshape((slices, 1, len(devices) // slices)),
+        ('x', 'y', 'z'),
+    )
+    mixed_tree = {
+        'mesh_2d': {'a': self.pytree['a'], 'c': self.pytree['c']['a']},
+        'mesh_3d': {
+            'replicated': jax.device_put(
+                np.arange(8, dtype=np.float32),
+                jax.sharding.NamedSharding(
+                    mesh_3d, jax.sharding.PartitionSpec()
+                ),
+            ),
+            'sharded': jax.device_put(
+                np.arange(16, dtype=np.float32).reshape((4, 4)),
+                jax.sharding.NamedSharding(
+                    mesh_3d, jax.sharding.PartitionSpec(None, 'z')
+                ),
+            ),
+        },
+    }
+    abstract_mixed = jax.tree.map(array_test_utils.as_abstract_type, mixed_tree)
+    manager = snapshotter.Snapshotter()
+    manager.save(0, mixed_tree)
+    manager.join()
+    assert manager._latest_snapshot is not None
+    for leaf in jax.tree.leaves(manager._latest_snapshot[0][0]):
+      leaf.delete()
+    with self._record_device_puts() as puts:
+      restored = manager.load(abstract_mixed, reset_snapshot_state=False)
+    test_utils.assert_tree_equal(self, mixed_tree, restored)
+    for source, target in puts:
+      if source.sharding.memory_kind == 'pinned_host':
+        self.assertEqual(source.sharding.device_set, target.device_set)
+
   def test_save_blocking_returns_pinned_host_state(self):
     manager = snapshotter.Snapshotter()
     scalar = jax.device_put(
@@ -675,7 +794,12 @@ class SnapshotterTest(parameterized.TestCase):
     self.assertEqual(manager.latest.step, 2)
     self.assertIs(pinned['it'], iterator)
     self.assertEqual(pinned['a'].sharding.memory_kind, 'pinned_host')
-    self.assertEqual(pinned['s'].sharding.memory_kind, 'pinned_host')
+    expected_scalar_sharding = jax.sharding.NamedSharding(
+        self.pytree['a'].sharding.mesh,
+        jax.sharding.PartitionSpec(),
+        memory_kind='pinned_host',
+    )
+    self.assertEqual(pinned['s'].sharding, expected_scalar_sharding)
 
     # Overwriting the snapshot leaves previously returned host buffers valid,
     # and same-step state updates re-snapshot instead of returning stale ones.
@@ -769,6 +893,171 @@ class SnapshotterTest(parameterized.TestCase):
       assert manager.latest is not None
       self.assertEqual(manager.latest.step, 2)
 
+  def test_copy_device_arrays_under_different_context_mesh(self):
+    manager = snapshotter.Snapshotter(
+        copy_device_arrays_for_async_transfer=True
+    )
+    other_mesh = jax.sharding.Mesh(
+        np.asarray(
+            [d for d in jax.devices() if d.slice_index in (0, 1)]
+        ).reshape((2, -1)),
+        ('x', 'y'),
+    )
+    scalar = jax.device_put(
+        7, jax.sharding.SingleDeviceSharding(jax.devices()[-1])
+    )
+    state = {'a': self.pytree['a'], 's': scalar}
+    abstract_state = {
+        'a': self.abstract_pytree['a'],
+        's': array_test_utils.as_abstract_type(scalar),
+    }
+    with jax.sharding.set_mesh(other_mesh):
+      manager.save(8, state)
+    manager.join()
+    self.assertIsNotNone(manager.latest)
+    self.assertEqual(manager.latest.step, 8)
+    restored = manager.load(abstract_state, reset_snapshot_state=False)
+    test_utils.assert_tree_equal(self, state, restored)
+
+  def test_save_concurrent_non_blocking_skips_while_staging(self):
+    manager = snapshotter.Snapshotter(
+        copy_device_arrays_for_async_transfer=True
+    )
+    staging_started = threading.Event()
+    release_staging = threading.Event()
+    self.addCleanup(release_staging.set)
+    original_copy = snapshotter._copy_arrays
+
+    def blocking_copy(state, *, may_alias=False):
+      staging_started.set()
+      release_staging.wait()
+      return original_copy(state, may_alias=may_alias)
+
+    with mock.patch.object(
+        snapshotter, '_copy_arrays', side_effect=blocking_copy
+    ) as mock_copy:
+      t1 = threading.Thread(target=manager.save, args=(1, self.pytree))
+      t1.start()
+      self.assertTrue(staging_started.wait(timeout=5.0))
+      # Concurrent save while t1 is still staging must skip without copying.
+      manager.save(2, self.pytree)
+      self.assertEqual(mock_copy.call_count, 1)
+
+      join_done = threading.Event()
+      t_join = threading.Thread(
+          target=lambda: (manager.join(), join_done.set())
+      )
+      t_join.start()
+      self.assertFalse(join_done.wait(timeout=0.2))
+      release_staging.set()
+      t1.join(timeout=5.0)
+      t_join.join(timeout=5.0)
+      self.assertTrue(join_done.is_set())
+    self.assertIsNotNone(manager.latest)
+    self.assertEqual(manager.latest.step, 1)
+
+  def test_load_raises_on_shape_mismatch(self):
+    manager = snapshotter.Snapshotter()
+    manager.save(1, {'a': self.pytree['a']})
+    manager.join()
+    bad_shape = jax.ShapeDtypeStruct(
+        (99,), np.float32, sharding=self.abstract_pytree['a'].sharding
+    )
+    with self.assertRaisesRegex(ValueError, 'shape mismatch'):
+      manager.load({'a': bad_shape})
+
+  def test_try_load_default_reset_snapshot_state_by_replica_count(self):
+    manager = snapshotter.Snapshotter()
+    manager.save(3, self.pytree)
+    manager.join()
+    original_snapshot = manager._latest_snapshot
+    self.assertIsNotNone(original_snapshot)
+
+    _, single_slice_target = _create_sharded_pytree(
+        [d for d in jax.devices() if d.slice_index == 0]
+    )
+    with self._record_device_puts() as single_puts:
+      step, restored = manager.try_load(single_slice_target)
+    self.assertEqual(step, 3)
+    self.assertIsNotNone(restored)
+    self.assertIs(manager._latest_snapshot, original_snapshot)
+    self.assertEmpty(
+        [t for _, t in single_puts if t.memory_kind == 'pinned_host']
+    )
+
+    with self._record_device_puts() as multi_puts:
+      step, restored_multi = manager.try_load(self.abstract_pytree_2_slices)
+    self.assertEqual(step, 3)
+    self.assertIsNotNone(restored_multi)
+    self.assertIsNot(manager._latest_snapshot, original_snapshot)
+    self.assertNotEmpty(
+        [t for _, t in multi_puts if t.memory_kind == 'pinned_host']
+    )
+
+  def test_save_blocking_round_trips_through_load_and_try_load(self):
+    manager = snapshotter.Snapshotter()
+    scalar = jax.device_put(
+        7, jax.sharding.SingleDeviceSharding(jax.devices()[0])
+    )
+    state = {'a': self.pytree['a'], 's': scalar, 'meta': {'tag': 'ok'}}
+    abstract_state = {
+        'a': self.abstract_pytree['a'],
+        's': array_test_utils.as_abstract_type(scalar),
+        'meta': {'tag': ''},
+    }
+    pinned = manager.save(4, state, wait=True)
+    self.assertIsNotNone(pinned)
+    restored = manager.load(abstract_state, reset_snapshot_state=False)
+    test_utils.assert_tree_equal(self, state, restored)
+    step, try_restored = manager.try_load(
+        abstract_state, reset_snapshot_state=False
+    )
+    self.assertEqual(step, 4)
+    test_utils.assert_tree_equal(self, state, try_restored)
+
+  def test_load_overlapping_saved_meshes_sharing_first_replica(self):
+    slices_01, _ = _create_sharded_pytree(
+        [d for d in jax.devices() if d.slice_index in (0, 1)]
+    )
+    slices_02, _ = _create_sharded_pytree(
+        [d for d in jax.devices() if d.slice_index in (0, 2)]
+    )
+    state = {'s01': slices_01['a'], 's02': slices_02['a']}
+    manager = snapshotter.Snapshotter()
+    manager.save(5, state)
+    manager.join()
+
+    target_mesh = jax.sharding.Mesh(
+        np.asarray(jax.devices()).reshape((4, -1)), ('r', 'm')
+    )
+    target_sharding = jax.sharding.NamedSharding(
+        target_mesh, jax.sharding.PartitionSpec()
+    )
+    abstract_leaf = jax.ShapeDtypeStruct(
+        state['s01'].shape, state['s01'].dtype, sharding=target_sharding
+    )
+    restored = manager.load(
+        {'s01': abstract_leaf, 's02': abstract_leaf},
+        reset_snapshot_state=False,
+    )
+    for key in ('s01', 's02'):
+      self.assertEqual(restored[key].sharding, target_sharding)
+      np.testing.assert_array_equal(
+          np.asarray(restored[key]), np.asarray(state[key])
+      )
+
+  def test_replicate_single_device_leaves_only_moves_single_device_arrays(self):
+    manager = snapshotter.Snapshotter()
+    scalar = jax.device_put(
+        7, jax.sharding.SingleDeviceSharding(jax.devices()[0])
+    )
+    state = {'a': self.pytree['a'], 'b': self.pytree['b'], 's': scalar}
+    with mock.patch.object(
+        snapshotter, '_put_arrays', wraps=snapshotter._put_arrays
+    ) as mock_put:
+      manager.save(6, state, wait=True)
+    mock_put.assert_called_once()
+    self.assertLen(mock_put.call_args.args[0], 1)
 
 if __name__ == '__main__':
   jax.config.parse_flags_with_absl()

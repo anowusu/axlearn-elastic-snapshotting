@@ -40,13 +40,31 @@ def _wrap_if_prng_key(x: Any, orig_x: Any) -> Any:
   return x
 
 
-def _copy_arrays(state: tree_types.PyTree) -> tree_types.PyTree:
+def _named_mesh(leaf: Any) -> jax.sharding.Mesh | None:
+  """Returns `leaf`'s `Mesh` if it uses `NamedSharding`, else None."""
+  sharding = getattr(leaf, "sharding", None)
+  if isinstance(sharding, jax.sharding.NamedSharding) and isinstance(
+      sharding.mesh, jax.sharding.Mesh
+  ):
+    return sharding.mesh
+  return None
+
+
+def _copy_arrays(
+    state: tree_types.PyTree, *, may_alias: bool = False
+) -> tree_types.PyTree:
   """Copies array leaves so that the caller may donate or mutate `state`."""
   arrays = _extract_arrays(state)
   host_indices = []
   for i, array in enumerate(arrays):
     if array.sharding.memory_kind in (None, "device"):
-      arrays[i] = jax.numpy.copy(array)
+      mesh = _named_mesh(array)
+      with (
+          jax.sharding.set_mesh(mesh)
+          if mesh is not None
+          else contextlib.nullcontext()
+      ):
+        arrays[i] = jax.numpy.copy(array)
     else:
       host_indices.append(i)
   if host_indices:
@@ -56,7 +74,7 @@ def _copy_arrays(state: tree_types.PyTree) -> tree_types.PyTree:
             arrays[i].sharding.with_memory_kind("pinned_host")
             for i in host_indices
         ],
-        may_alias=False,
+        may_alias=may_alias,
     )
     for i, copied in zip(host_indices, host_copies, strict=True):
       arrays[i] = copied
@@ -64,28 +82,22 @@ def _copy_arrays(state: tree_types.PyTree) -> tree_types.PyTree:
 
 
 def _is_replica_active(replica_tree: tree_types.PyTree) -> bool:
-  """Returns True if `replica_tree`'s slice placement is reachable."""
-  probe = next(
-      filter(is_shardable_array, jax.tree.leaves(replica_tree)), None
-  )
-  if probe is None:
+  """Returns True if `replica_tree`'s slice placements are reachable."""
+  probes = {
+      _named_mesh(array) or array.sharding: array
+      for array in _extract_arrays(replica_tree)
+  }
+  if not probes:
     return True
+  unwrapped = list(probes.values())
   try:
-    jax.block_until_ready(_unwrap_if_prng_key(probe)[...])
+    # Double a single probe so jax.block_until_ready uses the batched
+    # Client::GetReadyFuture path instead of Array::GetReadyFuture, which caches
+    # ready_future_ on IFRT Proxy without invalidating on slice death.
+    jax.block_until_ready(unwrapped * 2 if len(unwrapped) == 1 else unwrapped)
     return True
   except (jax.errors.JaxRuntimeError, RuntimeError):
     return False
-
-
-def _find_named_mesh(tree: tree_types.PyTree) -> jax.sharding.Mesh | None:
-  """Returns the mesh of the first `NamedSharding` leaf in `tree`, or None."""
-  for leaf in jax.tree.leaves(tree):
-    sharding = getattr(leaf, "sharding", None)
-    if isinstance(sharding, jax.sharding.NamedSharding) and isinstance(
-        sharding.mesh, jax.sharding.Mesh
-    ):
-      return sharding.mesh
-  return None
 
 
 def _extract_arrays(tree: tree_types.PyTree) -> list[jax.Array]:
@@ -109,105 +121,123 @@ def _replace_arrays(
   return jax.tree.unflatten(tree_def, leaves)
 
 
-def _can_match_target_submeshes(
+def _validate_array_replica_counts(
+    arrays: Sequence[jax.Array],
+    replica_axis_index: int,
+    *,
+    allow_single_device: bool = False,
+) -> tuple[dict[jax.sharding.Mesh, list[int]], int]:
+  """Groups `arrays` by `NamedSharding` mesh and validates replica counts."""
+  groups: dict[jax.sharding.Mesh, list[int]] = {}
+  unmeshed = None
+  for i, array in enumerate(arrays):
+    if (mesh := _named_mesh(array)) is not None:
+      groups.setdefault(mesh, []).append(i)
+    elif unmeshed is None and not (
+        allow_single_device
+        and isinstance(array.sharding, jax.sharding.SingleDeviceSharding)
+    ):
+      unmeshed = array
+  if not groups:
+    return {}, 1
+  if unmeshed is not None:
+    raise ValueError(
+        "Expected NamedSharding when a mesh is present, got"
+        f" {unmeshed.sharding}."
+    )
+  counts = {mesh.shape[mesh.axis_names[replica_axis_index]] for mesh in groups}
+  if len(counts) > 1:
+    raise ValueError(
+        "All JAX arrays must have the same number of replicas along the"
+        f" replica axis, got {sorted(counts)}."
+    )
+  return groups, next(iter(counts))
+
+
+def _can_match_global_submeshes(
     replica_arrays: Sequence[jax.Array],
     replica_mesh: jax.sharding.Mesh,
-    target_mesh: jax.sharding.Mesh,
+    global_mesh: jax.sharding.Mesh,
     axis_index: int,
 ) -> bool:
-  """Returns whether replicas can match `target_mesh` slice-locally.
-
-  Checks that `target_mesh` has matching axis names, axis types (needed by
-  `Mesh.__eq__` and `concatenate_by_mesh_axis`), and per-slice device shape,
-  and that every leaf uses `NamedSharding` on `replica_mesh` without sharding
-  along the replica axis so surviving slices are interchangeable donors.
-
-  Args:
-    replica_arrays: Unwrapped arrays from one active replica.
-    replica_mesh: Mesh of the active replica.
-    target_mesh: Target mesh to restore onto.
-    axis_index: Index of the replica axis in the mesh.
-  """
+  """Returns whether `replica_arrays` can match `global_mesh` slice-locally."""
   axis_name = replica_mesh.axis_names[axis_index]
+  specs = [tuple(getattr(array.sharding, "spec")) for array in replica_arrays]
   return (
-      target_mesh.axis_names == replica_mesh.axis_names
-      and target_mesh.axis_types == replica_mesh.axis_types
-      and target_mesh.devices.take([0], axis=axis_index).shape
-      == replica_mesh.devices.shape
-      and all(
-          isinstance(array.sharding, jax.sharding.NamedSharding)
-          and array.sharding.mesh == replica_mesh
-          and not any(
-              axis_name in jax.tree.leaves(dim) for dim in array.sharding.spec
-          )
-          for array in replica_arrays
-      )
+      global_mesh.axis_names == replica_mesh.axis_names
+      and global_mesh.axis_types == replica_mesh.axis_types
+      and replica_mesh.shape == {**global_mesh.shape, axis_name: 1}
+      and axis_name not in jax.tree.leaves(specs)
   )
 
 
-def _put_arrays(
-    state: tree_types.PyTree,
-    target_shardings: tree_types.PyTree | None = None,
-) -> tree_types.PyTree:
-  """Moves array leaves of `state` onto `target_shardings` via device memory."""
-  leaves = jax.tree.leaves(state)
-  arrays = [
-      _unwrap_if_prng_key(leaf) for leaf in leaves if is_shardable_array(leaf)
-  ]
-  if target_shardings is None:
-    shardings = [array.sharding.with_memory_kind(None) for array in arrays]
-  else:
-    shardings = [
-        target_sharding
-        for leaf, target_sharding in zip(
-            leaves, jax.tree.leaves(target_shardings), strict=True
-        )
-        if is_shardable_array(leaf)
-    ]
+def _put_arrays(arrays_tree: Any, target_shardings: Any = None) -> Any:
+  """Moves arrays via device memory onto target or existing device shardings."""
+  arrays, treedef = jax.tree.flatten(arrays_tree)
+  if not arrays:
+    return arrays_tree
+  shardings = (
+      [array.sharding.with_memory_kind(None) for array in arrays]
+      if target_shardings is None
+      else jax.tree.leaves(target_shardings)
+  )
 
-  def _move(stage_shardings: Sequence[Any]) -> None:
-    to_move = [
+  def _move(stage: Sequence[Any]) -> None:
+    indices = [
         i
-        for i, (array, sharding, target) in enumerate(
-            zip(arrays, stage_shardings, shardings, strict=True)
+        for i, (array, stage_sharding, target_sharding) in enumerate(
+            zip(arrays, stage, shardings, strict=True)
         )
-        if array.sharding != target and array.sharding != sharding
+        if array.sharding != target_sharding
+        and array.sharding != stage_sharding
     ]
-    if to_move:
+    if indices:
       moved = jax.device_put(
-          [arrays[i] for i in to_move],
-          [stage_shardings[i] for i in to_move],
+          [arrays[i] for i in indices], [stage[i] for i in indices]
       )
-      for i, array in zip(to_move, moved, strict=True):
+      for i, array in zip(indices, moved, strict=True):
         arrays[i] = array
 
-  # Stage cross-device transfers through device memory (b/574655289),
-  # skipping leaves already at their final target sharding.
-  # 1. Move off-target host arrays onto their local device memory.
+  # 1. Copy to device memory on source devices so pinned_host buffers never
+  #    cross slices (b/574655289).
   _move([array.sharding.with_memory_kind(None) for array in arrays])
-  # 2. Reshard off-target arrays across devices in device memory.
+  # 2. Reshard in device memory onto target devices.
   _move([sharding.with_memory_kind(None) for sharding in shardings])
-  # 3. Move arrays to their final target memory kind (e.g., pinned_host).
+  # 3. Move to the target memory kind.
   _move(shardings)
-  return _replace_arrays(state, arrays)
+  return jax.tree.unflatten(treedef, arrays)
 
 
 def _replicate_single_device_leaves(
-    tree: tree_types.PyTree,
-) -> tree_types.PyTree:
-  """Replicates single-device array leaves across the mesh of `tree`."""
-  mesh = _find_named_mesh(tree)
+    arrays: list[jax.Array],
+) -> list[jax.Array]:
+  """Replicates single-device array leaves across a mesh in `arrays`."""
+  mesh = next(
+      (
+          named_mesh
+          for array in arrays
+          if (named_mesh := _named_mesh(array)) is not None
+      ),
+      None,
+  )
   if mesh is None:
-    return tree
-  replicated = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
-  arrays = _extract_arrays(tree)
-  shardings = [
-      replicated
+    return arrays
+  single_indices = [
+      i
+      for i, array in enumerate(arrays)
       if isinstance(array.sharding, jax.sharding.SingleDeviceSharding)
-      else array.sharding
-      for array in arrays
   ]
-  return _replace_arrays(tree, _put_arrays(arrays, shardings))
+  if not single_indices:
+    return arrays
+  replicated = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+  moved = _put_arrays(
+      [arrays[i] for i in single_indices],
+      [replicated] * len(single_indices),
+  )
+  result = list(arrays)
+  for i, array in zip(single_indices, moved, strict=True):
+    result[i] = array
+  return result
 
 
 def _get_pathwaysutils():
@@ -258,9 +288,11 @@ class Snapshotter:
     )
     self._latest_snapshot: tuple[list[tree_types.PyTree], int] | None = None
     self._lock = threading.Lock()
+    self._cond = threading.Condition(self._lock)
     self._queue: queue.Queue[_SnapshotRequest] = queue.Queue(maxsize=1)
     self._generation = 0
     self._pending_count = 0
+    self._staging_count = 0
     self.replica_axis_index = replica_axis_index
     self._copy_on_device = copy_device_arrays_for_async_transfer
 
@@ -298,65 +330,46 @@ class Snapshotter:
         del request, replica_trees, staged
         with self._lock:
           self._pending_count -= 1
+          self._cond.notify_all()
         self._queue.task_done()
 
-  def _validate_snapshot_arrays(
-      self,
-      arrays: Sequence[jax.Array],
-      mesh: jax.sharding.Mesh | None,
-      *,
-      allow_single_device: bool = False,
-  ) -> None:
-    """Validates replica axis index and replica count uniformity."""
-    if mesh is None:
-      return
-    replica_counts = set()
-    for array in arrays:
-      if allow_single_device and isinstance(
-          array.sharding, jax.sharding.SingleDeviceSharding
-      ):
-        continue
-      if not isinstance(array.sharding, jax.sharding.NamedSharding):
-        raise ValueError(
-            "Expected NamedSharding when a mesh is present, got"
-            f" {array.sharding}."
-        )
-      array_mesh = array.sharding.mesh
-      replica_counts.add(
-          array_mesh.shape[array_mesh.axis_names[self.replica_axis_index]]
-      )
-    if len(replica_counts) > 1:
-      raise ValueError(
-          "All JAX arrays must have the same number of replicas along the"
-          f" replica axis, got {sorted(replica_counts)}."
-      )
-
   def _to_snapshot_state(
-      self, state: tree_types.PyTree, may_alias: bool = False
+      self,
+      state: tree_types.PyTree,
+      *,
+      may_alias: bool = False,
   ) -> tuple[tree_types.PyTree, list[tree_types.PyTree]]:
     """Copies a PyTree to pinned host memory, whole and split into replicas."""
-    replicated = _replicate_single_device_leaves(state)
-    arrays = _extract_arrays(replicated)
+    arrays = _extract_arrays(state)
     if not arrays:
       return state, [state]
-    mesh = _find_named_mesh(replicated)
-    self._validate_snapshot_arrays(arrays, mesh)
+    arrays = _replicate_single_device_leaves(arrays)
+    mesh_groups, num_replicas = _validate_array_replica_counts(
+        arrays, self.replica_axis_index
+    )
     pinned = jax.device_put(
         arrays,
         [array.sharding.with_memory_kind("pinned_host") for array in arrays],
         may_alias=may_alias,
     )
-    pinned_state = _replace_arrays(replicated, pinned)
-    # split_by_mesh_axis does not short-circuit axis size 1 (still dispatches
-    # IFRT RemapArrays).
-    if mesh is None:
+    pinned_state = _replace_arrays(state, pinned)
+    if num_replicas == 1:
+      # Avoid calling split_by_mesh_axis for a single replica since it does not
+      # short-circuit.
       return pinned_state, [pinned_state]
-    axis = mesh.axis_names[self.replica_axis_index]
-    if mesh.shape[axis] == 1:
-      return pinned_state, [pinned_state]
-    replicas = self._split_by_mesh_axis.split_by_mesh_axis(pinned, axis)
+
+    replicas = [list(arrays) for _ in range(num_replicas)]
+    for mesh, indices in mesh_groups.items():
+      axis = mesh.axis_names[self.replica_axis_index]
+      for replica_index, group_replica in enumerate(
+          self._split_by_mesh_axis.split_by_mesh_axis(
+              [pinned[i] for i in indices], axis
+          )
+      ):
+        for i, array in zip(indices, group_replica, strict=True):
+          replicas[replica_index][i] = array
     return pinned_state, [
-        _replace_arrays(replicated, replica) for replica in replicas
+        _replace_arrays(state, replica) for replica in replicas
     ]
 
   def save(
@@ -365,6 +378,7 @@ class Snapshotter:
       state: tree_types.PyTree,
       *,
       wait: bool = False,
+      may_alias: bool = False,
   ) -> tree_types.PyTree | None:
     """Backs up JAX array states to pinned host memory.
 
@@ -372,14 +386,19 @@ class Snapshotter:
     With `wait=True`, waits for pending snapshots, takes the snapshot of `step`
     synchronously, and returns `state` backed by the snapshot's pinned host
     arrays so callers (e.g., colocated Python checkpointers) can reuse the host
-    buffers without a second device-to-host transfer. Callers must not donate
-    or delete the returned arrays.
+    buffers without a second device-to-host transfer. Single-device array leaves
+    are returned replicated across the mesh in pinned host memory. Callers must
+    not donate or delete the returned arrays.
 
     Args:
       step: The training step number associated with the state.
       state: The PyTree to be saved.
       wait: Whether to take the snapshot of `step` synchronously and return the
         pinned host PyTree.
+      may_alias: If True, array leaves already in ``pinned_host`` memory may be
+        aliased instead of copied. Defaults to False so subsequent mutations or
+        donations of host-offloaded arrays do not corrupt the snapshot. Set to
+        True only when passing immutable ``pinned_host`` buffers.
 
     Returns:
       The pinned host PyTree of `state` when `wait=True`, or None otherwise.
@@ -389,40 +408,58 @@ class Snapshotter:
         # In copy-on-device mode, skip while any snapshot is in flight so at
         # most one extra HBM copy of `state` exists (queue.full() with
         # maxsize=1 would permit one in the worker plus one queued).
-        busy = (
-            self._pending_count > 0
-            if self._copy_on_device
-            else self._queue.full()
-        )
+        if self._copy_on_device:
+          busy = self._pending_count > 0
+        else:
+          busy = (
+              self._staging_count + self._queue.qsize() >= self._queue.maxsize
+          )
         if busy:
           logging.warning(
               "Snapshotter busy. Skipping snapshot for step %d", step
           )
           return None
-        generation = self._generation
-      if self._copy_on_device:
-        self._validate_snapshot_arrays(
-            _extract_arrays(state),
-            _find_named_mesh(state),
-            allow_single_device=True,
-        )
-        request = _SnapshotRequest(
-            step=step, generation=generation, staged_copy=_copy_arrays(state)
-        )
-      else:
-        _, replica_trees = self._to_snapshot_state(state)
-        request = _SnapshotRequest(
-            step=step, generation=generation, replica_trees=replica_trees
-        )
-      with self._lock:
         self._pending_count += 1
-      self._queue.put(request)
+        self._staging_count += 1
+        generation = self._generation
+      try:
+        if self._copy_on_device:
+          _validate_array_replica_counts(
+              _extract_arrays(state),
+              self.replica_axis_index,
+              allow_single_device=True,
+          )
+          request = _SnapshotRequest(
+              step=step,
+              generation=generation,
+              staged_copy=_copy_arrays(state, may_alias=may_alias),
+          )
+        else:
+          _, replica_trees = self._to_snapshot_state(state, may_alias=may_alias)
+          request = _SnapshotRequest(
+              step=step, generation=generation, replica_trees=replica_trees
+          )
+      except BaseException:
+        with self._lock:
+          self._staging_count -= 1
+          self._pending_count -= 1
+          self._cond.notify_all()
+        raise
+      with self._lock:
+        self._staging_count -= 1
+        if generation != self._generation:
+          self._pending_count -= 1
+          self._cond.notify_all()
+          return None
+        self._queue.put_nowait(request)
       return None
 
     self.join()
     with self._lock:
       generation = self._generation
-    pinned_state, replica_trees = self._to_snapshot_state(state)
+    pinned_state, replica_trees = self._to_snapshot_state(
+        state, may_alias=may_alias
+    )
     jax.block_until_ready(_extract_arrays((pinned_state, replica_trees)))
     with self._lock:
       if generation == self._generation:
@@ -481,7 +518,7 @@ class Snapshotter:
         with self._lock:
           if (
               self._latest_snapshot is not None
-              and self._latest_snapshot[1] == step
+              and self._latest_snapshot[0] is replica_trees
           ):
             self._latest_snapshot = None
         return None, None
@@ -495,23 +532,29 @@ class Snapshotter:
     # device memory. In either memory, concatenate copies rather than the
     # snapshot's replicas: concatenating donates its inputs, and the snapshot
     # must survive a failed load (e.g. a slice going down) for it to be retried.
-    mesh = _find_named_mesh(abstract_state)
-    device_state = self._restore_replicas(active_trees, mesh)
-
-    def _extract_target_sharding(leaf: Any, abs_leaf: Any) -> Any:
-      if not is_shardable_array(leaf):
-        return leaf
-      if (target_shape := tuple(abs_leaf.shape)) != leaf.shape:
-        raise ValueError(
-            f"Restored replica shape mismatch: {target_shape} != {leaf.shape}."
-        )
-      return abs_leaf.sharding
-
-    target_shardings = jax.tree.map(
-        _extract_target_sharding, device_state, abstract_state
+    pairs: list[tuple[Any, Any]] = []
+    jax.tree.map(
+        lambda x, y: pairs.append((x, y)) if is_shardable_array(x) else None,
+        active_trees[0],
+        abstract_state,
     )
-    restored_state = _put_arrays(device_state, target_shardings)
-    jax.block_until_ready(_extract_arrays(restored_state))
+    device_arrays = self._restore_replicas(
+        active_trees, [_named_mesh(abstract_leaf) for _, abstract_leaf in pairs]
+    )
+    for array, (orig_leaf, abstract_leaf) in zip(
+        device_arrays, pairs, strict=True
+    ):
+      restored_shape = _wrap_if_prng_key(array, orig_leaf).shape
+      if (target_shape := tuple(abstract_leaf.shape)) != restored_shape:
+        raise ValueError(
+            f"Restored replica shape mismatch: {target_shape} !="
+            f" {restored_shape}."
+        )
+    restored_arrays = _put_arrays(
+        device_arrays, [abstract_leaf.sharding for _, abstract_leaf in pairs]
+    )
+    jax.block_until_ready(restored_arrays)
+    restored_state = _replace_arrays(active_trees[0], restored_arrays)
 
     if reset_snapshot_state:
       _, new_replica_trees = self._to_snapshot_state(restored_state)
@@ -521,66 +564,76 @@ class Snapshotter:
 
     return step, restored_state
 
-  def _restore_replicas(
+  def _restore_mesh_group(
       self,
-      active_trees: Sequence[tree_types.PyTree],
-      target_mesh: jax.sharding.Mesh | None,
-  ) -> tree_types.PyTree:
-    """Moves `active_trees` to device memory and concatenates along slices."""
-    replica_mesh = _find_named_mesh(active_trees[0])
+      group_replicas: Sequence[list[jax.Array]],
+      replica_mesh: jax.sharding.Mesh | None,
+      global_mesh: jax.sharding.Mesh | None,
+  ) -> list[jax.Array]:
+    """Restores one mesh-homogeneous group of replica arrays to device."""
     if replica_mesh is None:
-      return _put_arrays(active_trees[0])
-
+      return _put_arrays(group_replicas[0])
     axis_index = self.replica_axis_index
     axis_name = replica_mesh.axis_names[axis_index]
-    replicas = [_extract_arrays(tree) for tree in active_trees]
-    if target_mesh is None or not _can_match_target_submeshes(
-        replicas[0], replica_mesh, target_mesh, axis_index
+    if global_mesh is None or not _can_match_global_submeshes(
+        group_replicas[0], replica_mesh, global_mesh, axis_index
     ):
-      slices = _put_arrays(replicas)
+      slices = _put_arrays(group_replicas)
     else:
       submeshes = [
           jax.sharding.Mesh(
-              target_mesh.devices.take([i], axis=axis_index),
-              target_mesh.axis_names,
-              axis_types=target_mesh.axis_types,
+              global_mesh.devices.take([i], axis_index),
+              global_mesh.axis_names,
+              global_mesh.axis_types,
           )
-          for i in range(target_mesh.devices.shape[axis_index])
+          for i in range(global_mesh.shape[axis_name])
       ]
-      pinned_by_mesh = {
-          _find_named_mesh(replica): replica for replica in replicas
-      }
-      missing = [
-          submesh for submesh in submeshes if submesh not in pinned_by_mesh
-      ]
-      local_replicas = (
-          replicas if missing else [pinned_by_mesh[s] for s in submeshes]
+      pinned = {_named_mesh(replica[0]): replica for replica in group_replicas}
+      missing = [submesh for submesh in submeshes if submesh not in pinned]
+      keys = list(pinned) if missing else submeshes
+      donors = _put_arrays([pinned[submesh] for submesh in keys])
+      specs = [array.sharding.spec for array in donors[0]]
+      filled = _put_arrays(
+          [
+              [donors[(k + j) % len(donors)][j] for j in range(len(specs))]
+              for k in range(len(missing))
+          ],
+          [
+              [jax.sharding.NamedSharding(submesh, spec) for spec in specs]
+              for submesh in missing
+          ],
       )
-      donors = _put_arrays(local_replicas)
-      by_mesh = {donor[0].sharding.mesh: donor for donor in donors}
-      if missing:
-        specs = [array.sharding.spec for array in donors[0]]
-        # Stripe leaves round-robin across surviving donors to spread DCN
-        # egress bandwidth across slices.
-        sources = [
-            [donors[(k + j) % len(donors)][j] for j in range(len(specs))]
-            for k in range(len(missing))
-        ]
-        target_shardings = [
-            [jax.sharding.NamedSharding(submesh, spec) for spec in specs]
-            for submesh in missing
-        ]
-        by_mesh.update(
-            zip(missing, _put_arrays(sources, target_shardings), strict=True)
-        )
-      slices = [by_mesh[s] for s in submeshes]
-
+      by_mesh = dict(zip(keys, donors)) | dict(zip(missing, filled))
+      slices = [by_mesh[submesh] for submesh in submeshes]
     if len(slices) == 1:
-      return _replace_arrays(active_trees[0], slices[0])
-    concatenated = self._concatenate_by_mesh_axis.concatenate_by_mesh_axis(
+      return slices[0]
+    return self._concatenate_by_mesh_axis.concatenate_by_mesh_axis(
         slices, axis_name
     )
-    return _replace_arrays(active_trees[0], concatenated)
+
+  def _restore_replicas(
+      self,
+      active_trees: Sequence[tree_types.PyTree],
+      global_meshes: Sequence[jax.sharding.Mesh | None],
+  ) -> list[jax.Array]:
+    """Moves `active_trees` to device memory and concatenates along slices."""
+    replicas = [_extract_arrays(tree) for tree in active_trees]
+    if not replicas[0]:
+      return []
+    groups: dict[Any, list[int]] = {}
+    for i, global_mesh in enumerate(global_meshes):
+      replica_meshes = tuple(_named_mesh(replica[i]) for replica in replicas)
+      groups.setdefault((replica_meshes, global_mesh), []).append(i)
+    restored: list[Any] = [None] * len(replicas[0])
+    for (replica_meshes, global_mesh), indices in groups.items():
+      group_restored = self._restore_mesh_group(
+          [[replica[i] for i in indices] for replica in replicas],
+          replica_meshes[0],
+          global_mesh,
+      )
+      for i, arr in zip(indices, group_restored, strict=True):
+        restored[i] = arr
+    return restored
 
   def try_load(
       self,
@@ -609,9 +662,12 @@ class Snapshotter:
         shapes.
     """
     if reset_snapshot_state is None:
-      mesh = _find_named_mesh(abstract_state)
-      reset_snapshot_state = bool(
-          mesh and mesh.shape[mesh.axis_names[self.replica_axis_index]] > 1
+      axis_index = self.replica_axis_index
+      reset_snapshot_state = any(
+          -len(mesh.devices.shape) <= axis_index < len(mesh.devices.shape)
+          and mesh.devices.shape[axis_index] > 1
+          for leaf in jax.tree.leaves(abstract_state)
+          if (mesh := _named_mesh(leaf)) is not None
       )
     return self._load(
         abstract_state,
@@ -620,7 +676,9 @@ class Snapshotter:
     )
 
   def join(self) -> None:
-    """Blocks until all queued snapshot requests have been processed."""
+    """Blocks until all staged and queued snapshot requests finish."""
+    with self._cond:
+      self._cond.wait_for(lambda: self._pending_count == 0)
     self._queue.join()
 
   def cancel_pending(self) -> None:
@@ -632,6 +690,7 @@ class Snapshotter:
           self._queue.get_nowait()
           self._pending_count -= 1
           self._queue.task_done()
+      self._cond.notify_all()
 
   @property
   def latest(self) -> training_metadata_types.CheckpointMetadata[None] | None:
