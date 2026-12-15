@@ -37,9 +37,15 @@ def available_slice_count() -> Optional[int]:
         return None
 
 
+def _max_batch_multiplier(cfg: Any) -> Optional[int]:
+    max_b = getattr(cfg, "elastic_max_batch_multiplier", None)
+    return max_b if max_b and max_b > 0 else None
+
+
 def configure_trainer(cfg: Any, fv: flags.FlagValues) -> None:
     cfg.elastic_enabled, cfg.elastic_min_slice_count = True, fv.elastic_min_slice_count
     cfg.elastic_scale_grad_accumulation = fv.elastic_scale_grad_accumulation
+    cfg.elastic_max_batch_multiplier = _max_batch_multiplier(fv)
     cfg.checkpointer.skip_uncommitted_checkpoint = False
     if fv.elastic_backup_kind == "snapshot":
         from orbax.checkpoint.experimental.v1.training.pathways import Snapshotter
@@ -81,7 +87,11 @@ def reconfigure_mesh(trainer: Any, live: Any, plan: Any = None, compile_it: bool
     trainer._mesh = jax.sharding.Mesh(live, cfg.mesh_axis_names)
     with trainer.mesh():
         s0 = getattr(cfg.learner.forward_fn_transformation, "steps", 0) or 0
-        kw = dict(num_devices=live.size, scale=cfg.elastic_scale_grad_accumulation)
+        kw = dict(
+            num_devices=live.size,
+            scale=cfg.elastic_scale_grad_accumulation,
+            max_batch_multiplier=_max_batch_multiplier(cfg),
+        )
         b, n, c = plan or (sc.plan_step_scaling(s0, **kw) if sc else (1, s0, 1))
         trainer._elastic_chunks = c if getattr(trainer, "_chunked_input", False) else 1
         acc = gradient_accumulation.MetricAccumulator.default_config()
@@ -104,7 +114,11 @@ def aot_compile(trainer: Any) -> None:
     reconfigure_mesh(trainer, full := trainer._mesh.devices, compile_it=on)
     if on:
         s0 = getattr(cfg.learner.forward_fn_transformation, "steps", 0) or 0
-        kw = dict(base_grad_accum_steps=s0, scale=cfg.elastic_scale_grad_accumulation)
+        kw = dict(
+            base_grad_accum_steps=s0,
+            scale=cfg.elastic_scale_grad_accumulation,
+            max_batch_multiplier=_max_batch_multiplier(cfg),
+        )
         for d in mgr.aot_slice_subsets(cfg.elastic_min_slice_count):
             b, n = trainer._step_scaler.compile_with_backoff(
                 lambda p, d=d: reconfigure_mesh(trainer, d, p, True), num_devices=len(d), **kw
