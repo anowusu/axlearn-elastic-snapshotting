@@ -379,20 +379,21 @@ class SpmdTrainer(Module):
             )
             # Create evalers, which depend on model_param_partition_specs.
             self._evalers = {}
-            for evaler_name, evaler_cfg in cfg.evalers.items():
-                evaler_cfg.summary_writer.dir = evaler_cfg.summary_writer.dir or os.path.join(
-                    cfg.dir, "summaries", evaler_name
-                )
-                if cfg.batch_axis_names is not None:
-                    maybe_set_config(
-                        evaler_cfg.input, partition_spec=PartitionSpec(cfg.batch_axis_names)
+            with elastic_utils.full_mesh(self):
+                for evaler_name, evaler_cfg in cfg.evalers.items():
+                    evaler_cfg.summary_writer.dir = evaler_cfg.summary_writer.dir or os.path.join(
+                        cfg.dir, "summaries", evaler_name
                     )
-                self._evalers[evaler_name] = self._add_child(
-                    evaler_name,
-                    evaler_cfg,
-                    model=self.model,
-                    model_param_partition_specs=model_param_partition_specs,
-                )
+                    if cfg.batch_axis_names is not None:
+                        maybe_set_config(
+                            evaler_cfg.input, partition_spec=PartitionSpec(cfg.batch_axis_names)
+                        )
+                    self._evalers[evaler_name] = self._add_child(
+                        evaler_name,
+                        evaler_cfg,
+                        model=self.model,
+                        model_param_partition_specs=model_param_partition_specs,
+                    )
         self._maybe_record_event(measurement.Event.END_ACCELERATOR_INIT)
         self._record_slice_counts()
 
@@ -1254,15 +1255,82 @@ class SpmdTrainer(Module):
         # Note: we will use the same eval key as the training keys of the future step,
         # which should be okay.
         prng_key = self._trainer_state.prng_key
-        for evaler_name, evaler in self._evalers.items():
-            prng_key, summaries, _ = evaler.eval_step(
-                self.step,
-                prng_key=prng_key,
-                model_params=self.model_params_for_eval(),
-                train_summaries=train_summaries,
-                force_run=bool(force_runs is not None and evaler_name in force_runs),
-            )
-            evaler_summaries[evaler_name] = summaries
+        eval_mesh, batch_splits = elastic_utils.eval_plan(self)
+        if eval_mesh is None and batch_splits == 1:
+            for evaler_name, evaler in self._evalers.items():
+                prng_key, summaries, _ = evaler.eval_step(
+                    self.step,
+                    prng_key=prng_key,
+                    model_params=self.model_params_for_eval(),
+                    train_summaries=train_summaries,
+                    force_run=bool(force_runs is not None and evaler_name in force_runs),
+                )
+                evaler_summaries[evaler_name] = summaries
+        else:
+            due_evalers = []
+            for evaler_name, evaler in self._evalers.items():
+                is_due = (force_runs is not None and evaler_name in force_runs) or (
+                    evaler._eval_policy(  # pylint: disable=protected-access
+                        step=self.step, train_summaries=(train_summaries or {})
+                    )
+                )
+                if not is_due:
+                    evaler_summaries[evaler_name] = None
+                    continue
+                if batch_splits > 1 and not elastic_utils.eval_supports_batch_split(evaler):
+                    warned = getattr(self, "_elastic_eval_split_warned", None)
+                    if warned is None:
+                        warned = self._elastic_eval_split_warned = set()
+                    if evaler_name not in warned:
+                        warned.add(evaler_name)
+                        logging.warning(
+                            "[ELASTIC][EVAL] Skipping evaler %s while degraded "
+                            "(splits=%d): input dispatcher does not support host batch splitting.",
+                            evaler_name,
+                            batch_splits,
+                        )
+                    evaler_summaries[evaler_name] = None
+                    continue
+                due_evalers.append((evaler_name, evaler))
+            if due_evalers:
+                params = self.model_params_for_eval()
+                axis = elastic_utils.dcn_axis_name(self)
+                k = self._mesh.shape[axis]
+                d = eval_mesh.shape[axis] if eval_mesh is not None else k
+                bytes_before = (
+                    elastic_utils._device_bytes_in_use(eval_mesh)  # pylint: disable=protected-access
+                    if eval_mesh is not None
+                    else None
+                )
+                if eval_mesh is not None:
+                    prng_key, params = elastic_utils.view_on_first_slices(
+                        (prng_key, params), mesh=self._mesh, axis=axis, d=d
+                    )
+                    bytes_after = elastic_utils._device_bytes_in_use(eval_mesh)  # pylint: disable=protected-access
+                else:
+                    bytes_after = None
+                self._step_log(
+                    "[ELASTIC][EVAL] evalers=%s k=%d d=%d splits=%d hbm_view_bytes=%s->%s",
+                    [n for n, _ in due_evalers],
+                    k,
+                    d,
+                    batch_splits,
+                    bytes_before,
+                    bytes_after,
+                )
+                with eval_mesh if eval_mesh is not None else contextlib.nullcontext():
+                    for evaler_name, evaler in due_evalers:
+                        prng_key, summaries, _ = evaler.eval_step(
+                            self.step,
+                            prng_key=prng_key,
+                            model_params=params,
+                            train_summaries=train_summaries,
+                            force_run=True,
+                            num_batch_splits=batch_splits,
+                        )
+                        evaler_summaries[evaler_name] = summaries
+                # Drop sub-mesh alias references before the next donating train step.
+                del params, prng_key
         if any(summaries is not None for summaries in evaler_summaries.values()):
             self._maybe_record_event(
                 measurement.Event.START_CUSTOM_BADPUT_EVENT,

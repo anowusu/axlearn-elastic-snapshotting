@@ -558,6 +558,31 @@ def every_n_steps_policy(
     return fn
 
 
+def _split_batches(batches, num_splits: int):
+    """Splits each host batch along dim 0 into ``num_splits`` equal contiguous chunks."""
+    if num_splits <= 1:
+        yield from batches
+        return
+    for batch in batches:
+        leaves = jax.tree.leaves(batch)
+        if not leaves:
+            yield batch
+            continue
+        for leaf in leaves:
+            if leaf.shape[0] % num_splits != 0:
+                raise ValueError(
+                    f"Eval batch dim 0 ({leaf.shape[0]}) cannot be split evenly into "
+                    f"{num_splits} parts."
+                )
+        for i in range(num_splits):
+            yield jax.tree.map(
+                lambda x, i=i: x[
+                    i * (x.shape[0] // num_splits) : (i + 1) * (x.shape[0] // num_splits)
+                ],
+                batch,
+            )
+
+
 class SpmdEvaler(Module):
     """An evaler implementation that supports partitioning of computation and data with GSPMD."""
 
@@ -625,6 +650,7 @@ class SpmdEvaler(Module):
         return_aux: bool = False,
         train_summaries: Optional[NestedTensor] = None,
         force_run: bool = False,
+        num_batch_splits: int = 1,
     ) -> tuple[Tensor, Optional[dict[str, Any]], Optional[list[NestedTensor]]]:
         """Runs eval for the given step.
 
@@ -683,7 +709,9 @@ class SpmdEvaler(Module):
         forward_outputs = None
         stop_trace_iter = None
         eval_input_iter = iter(self.input.dataset())
-        for batch_ix, input_batch in enumerate(self.input.batches(eval_input_iter)):
+        for batch_ix, input_batch in enumerate(
+            _split_batches(self.input.batches(eval_input_iter), num_batch_splits)
+        ):
             logging.log_first_n(logging.INFO, "Evaler input_batch=%s", 3, utils.shapes(input_batch))
 
             if batch_ix == stop_trace_iter:
