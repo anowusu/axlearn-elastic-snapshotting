@@ -199,6 +199,40 @@ def get_trainer_config(
     return trainer_config
 
 
+def _make_sigterm_handler(recorder: Any, *, main_pid: int):
+    """Returns the trainer's SIGTERM (preemption/eviction) handler.
+
+    Processes forked from the trainer inherit this handler, e.g. the ml-goodput-measurement
+    uploader workers, which are stopped with SIGTERM by `Process.terminate()` and at interpreter
+    exit. Such a process must not record a preemption (that would write a bogus preemption entry
+    from a forked copy of the recorder, and may hang on state that did not survive the fork), so
+    it restores the default action and re-raises SIGTERM, i.e. terminates as if no handler had
+    been installed.
+
+    Args:
+        recorder: The measurement recorder; its `record_preemption` (if any) is called on SIGTERM
+            in the trainer process.
+        main_pid: PID of the trainer process that installs the handler.
+
+    Returns:
+        A signal handler for SIGTERM.
+    """
+
+    def _on_sigterm(signum, frame):
+        del frame
+        if os.getpid() != main_pid:
+            # Inherited by a forked child: behave like the default SIGTERM action.
+            signal.signal(signum, signal.SIG_DFL)
+            os.kill(os.getpid(), signum)
+            os._exit(128 + signum)  # Only reached if the signal is blocked.
+        logging.warning("Received SIGTERM (preemption/eviction); flushing goodput state.")
+        if (rec_preempt := getattr(recorder, "record_preemption", None)) is not None:
+            rec_preempt()
+        raise SystemExit(143)
+
+    return _on_sigterm
+
+
 def run_trainer(trainer_config: SpmdTrainer.Config) -> Any:
     measurement.record_event(measurement.Event.START_JOB)
     trainer_config_debug_string = trainer_config.debug_string()
@@ -222,15 +256,7 @@ def run_trainer(trainer_config: SpmdTrainer.Config) -> Any:
     prng_key = jax.random.PRNGKey(seed=FLAGS.trainer_prng_seed)
     recorder = measurement.global_recorder
     prev_sigterm = signal.getsignal(signal.SIGTERM)
-
-    def _on_sigterm(signum, frame):
-        del signum, frame
-        logging.warning("Received SIGTERM (preemption/eviction); flushing goodput state.")
-        if (rec_preempt := getattr(recorder, "record_preemption", None)) is not None:
-            rec_preempt()
-        raise SystemExit(143)
-
-    signal.signal(signal.SIGTERM, _on_sigterm)
+    signal.signal(signal.SIGTERM, _make_sigterm_handler(recorder, main_pid=os.getpid()))
     try:
         with recorder.maybe_monitor_all() if recorder is not None else contextlib.nullcontext():
             try:
